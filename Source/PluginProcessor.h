@@ -43,18 +43,43 @@ public:
     bool copySpectrum (std::array<float, numBins>& dest) const;   // dB, bins linéaires
     float getConfidence() const { return detectedConf.load(); }
 
+    // Ratio fréquentiel de chaque partiel : H = 1..7, I = ratios mesurés (repli 1.5..7.5 si non détectés)
+    float partialRatio (int i) const
+    {
+        if (partial::isHarmonic (i)) return (float) (i + 1);
+        const float r = inharmRatio[(size_t) (i - partial::perBank)].load();
+        return r > 1.05f ? r : partial::ratio (i);
+    }
+    std::array<std::atomic<float>, partial::perBank> inharmRatio;   // 0 = non détecté
+    std::atomic<float> residual { 0.f };                            // énergie non classifiée (0..1)
+
     std::atomic<float>* timeResParam = nullptr;
     mutable juce::SpinLock spectrumLock;
     std::array<float, numBins> spectrum {};
 
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
+    float smoothedRatio (int i) const;
+    void routeAndMix (juce::AudioBuffer<float>& main, int n, double sr);
 
     class Analyzer;
     std::unique_ptr<Analyzer> analyzer;
 
     std::array<std::atomic<float>*, partial::numPartials> gainP {}, onP {}, killP {};
     std::atomic<float>*modeP = nullptr, *freeP = nullptr, *scP = nullptr;
+    std::atomic<float> *dryP = nullptr, *fxRetP = nullptr, *movRateP = nullptr;
+    std::array<std::atomic<float>*, partial::numPartials> isoP {};
+    std::array<std::array<std::atomic<float>*, 3>, partial::numPartials> sendP {};
+
+    // routage FX libre
+    std::array<Biquad, partial::numPartials> bpFilters;
+    std::array<float, partial::perBank> ratioSm {};
+    juce::AudioBuffer<float> fxBus[3], isoBuf, tmpBuf;
+    int fxCapacity = 0;
+    juce::Reverb reverb;
+    std::vector<float> spreadBuf;
+    int spreadPos = 0;
+    float lfoPhase = 0.f;
 
     std::array<Biquad, partial::numPartials> filters;
     std::array<bool, partial::numPartials> active {};

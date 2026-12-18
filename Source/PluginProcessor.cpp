@@ -39,6 +39,7 @@ private:
             std::copy (buf.begin(), buf.end(), fftData.begin());
             window.multiplyWithWindowingTable (fftData.data(), (size_t) fftSize);
             fft.performFrequencyOnlyForwardTransform (fftData.data());
+            classifyPeaks (sr);
             const juce::SpinLock::ScopedLockType sl (owner.spectrumLock);
             for (int i = 0; i < numBins; ++i)
             {
@@ -46,6 +47,60 @@ private:
                 owner.spectrum[(size_t) i] = juce::Decibels::gainToDecibels (mag, -120.f);
             }
         }
+    }
+
+    // Inharmoniques = pics spectraux non conformes à la série harmonique de f0 (pas de simples
+    // fréquences entre deux harmoniques). Dédoublonnage des pics + mesure du résiduel non classifié.
+    void classifyPeaks (double sr)
+    {
+        const bool freeMode = (int) owner.modeP->load() == 2;
+        if (! freeMode && owner.detectedConf.load() < 0.6f) return;
+        const double f0 = owner.displayF0.load();
+        if (f0 < 30.0) return;
+        const double binHz = sr / fftSize;
+        const int maxBin = juce::jmin (numBins - 2, (int) (0.45 * sr / binHz));
+        float maxMag = 0.f; double total = 0.0;
+        for (int b = 2; b <= maxBin; ++b) { maxMag = juce::jmax (maxMag, fftData[(size_t) b]); total += (double) fftData[(size_t) b] * fftData[(size_t) b]; }
+        if (maxMag < 1e-6f || total <= 0.0) return;
+
+        struct Cand { float ratio, mag; };
+        std::vector<Cand> cands;
+        const float thr = maxMag * 0.01f;
+        for (int b = 2; b <= maxBin; ++b)
+        {
+            const float m = fftData[(size_t) b], a = fftData[(size_t) b - 1], cc = fftData[(size_t) b + 1];
+            if (m < thr || m <= a || m < cc) continue;
+            const float d = a + cc - 2.f * m;
+            const float delta = std::abs (d) > 1e-12f ? 0.5f * (a - cc) / d : 0.f;
+            const double r = ((b + delta) * binHz) / f0;
+            const double k = std::round (r);
+            if (r >= 1.2 && r <= 12.0 && std::abs (r - k) >= 0.04) cands.push_back ({ (float) r, m });
+        }
+        std::sort (cands.begin(), cands.end(), [] (const Cand& x, const Cand& y) { return x.mag > y.mag; });
+        std::vector<float> chosen;
+        for (auto& cd : cands)
+        {
+            bool dup = false;
+            for (float r : chosen) if (std::abs (r - cd.ratio) < 0.08f) { dup = true; break; }
+            if (! dup) chosen.push_back (cd.ratio);
+            if ((int) chosen.size() == partial::perBank) break;
+        }
+        std::sort (chosen.begin(), chosen.end());
+        for (int j = 0; j < partial::perBank; ++j)
+            owner.inharmRatio[(size_t) j].store (j < (int) chosen.size() ? chosen[(size_t) j] : 0.f);
+
+        double tracked = 0.0;
+        for (int b = 2; b <= maxBin; ++b)
+        {
+            const double f = b * binHz;
+            for (int i = 0; i < partial::numPartials; ++i)
+            {
+                const double pf = f0 * owner.partialRatio (i);
+                if (std::abs (f - pf) <= juce::jmax (2.0 * binHz, 0.03 * pf))
+                { tracked += (double) fftData[(size_t) b] * fftData[(size_t) b]; break; }
+            }
+        }
+        owner.residual.store ((float) juce::jlimit (0.0, 1.0, 1.0 - tracked / total));
     }
 
     // YIN (de Cheveigné & Kawahara, 2002). La fenêtre croît avec TIME RESOLUTION.
@@ -121,6 +176,15 @@ PartialAudioProcessor::PartialAudioProcessor()
         onP[(size_t) i]   = apvts.getRawParameterValue (partial::id (i, "on"));
         killP[(size_t) i] = apvts.getRawParameterValue (partial::id (i, "kill"));
     }
+    for (auto& r : inharmRatio) r.store (0.f);
+    for (int i = 0; i < partial::numPartials; ++i)
+    {
+        isoP[(size_t) i] = apvts.getRawParameterValue (partial::id (i, "iso"));
+        for (int k = 0; k < 3; ++k) sendP[(size_t) i][(size_t) k] = apvts.getRawParameterValue (partial::fxId (i, k));
+    }
+    dryP = apvts.getRawParameterValue ("dry");
+    fxRetP = apvts.getRawParameterValue ("fxret");
+    movRateP = apvts.getRawParameterValue ("movrate");
     modeP = apvts.getRawParameterValue ("mode");
     freeP = apvts.getRawParameterValue ("freefreq");
     scP   = apvts.getRawParameterValue ("sidechain");
@@ -147,6 +211,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout PartialAudioProcessor::creat
                                                       AudioParameterFloatAttributes().withLabel ("dB")));
         l.add (std::make_unique<AudioParameterBool> (ParameterID { partial::id (i, "on"), 1 }, n + " On", true));
         l.add (std::make_unique<AudioParameterBool> (ParameterID { partial::id (i, "kill"), 1 }, n + " Kill", false));
+        l.add (std::make_unique<AudioParameterBool> (ParameterID { partial::id (i, "iso"), 1 }, n + " Isolate", false));
+        for (int k = 0; k < 3; ++k)
+            l.add (std::make_unique<AudioParameterFloat> (ParameterID { partial::fxId (i, k), 1 }, n + " Send " + partial::fxNames()[k],
+                                                          NormalisableRange<float> (0.f, 1.f, 0.001f), 0.f));
     }
     l.add (std::make_unique<AudioParameterChoice> (ParameterID { "mode", 1 }, "Tracking Mode",
                                                    StringArray { "MONO", "POLY", "FREE" }, 0));
@@ -157,6 +225,12 @@ juce::AudioProcessorValueTreeState::ParameterLayout PartialAudioProcessor::creat
                                                    StringArray { "STATIC", "MOVE", "FINE ADJUST" }, 1));
     l.add (std::make_unique<AudioParameterChoice> (ParameterID { "timeres", 1 }, "Time Resolution", partial::timeResLabels(), 1));
     l.add (std::make_unique<AudioParameterChoice> (ParameterID { "gainres", 1 }, "Gain Resolution", partial::gainResLabels(), 3));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { "freeze", 1 }, "Spectral Freeze", false));
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { "zoom", 1 }, "Frequency Zoom", partial::zoomLabels(), 0));
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { "dry", 1 }, "Dry", NormalisableRange<float> (0.f, 1.f, 0.001f), 1.f));
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { "fxret", 1 }, "FX Return", NormalisableRange<float> (0.f, 1.f, 0.001f), 1.f));
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { "movrate", 1 }, "Movement Rate", NormalisableRange<float> (0.1f, 8.f, 0.01f, 0.5f), 0.5f,
+                                                  AudioParameterFloatAttributes().withLabel ("Hz")));
     l.add (std::make_unique<AudioParameterBool> (ParameterID { "sidechain", 1 }, "Sidechain Detect", false));
     return l;
 }
@@ -170,11 +244,22 @@ bool PartialAudioProcessor::isBusesLayoutSupported (const BusesLayout& l) const
     return sc.isDisabled() || sc == juce::AudioChannelSet::mono() || sc == juce::AudioChannelSet::stereo();
 }
 
-void PartialAudioProcessor::prepareToPlay (double sr, int)
+void PartialAudioProcessor::prepareToPlay (double sr, int samplesPerBlock)
 {
     sampleRateAtomic.store (sr);
     for (auto& f : filters) { f = Biquad(); }
+    for (auto& f : bpFilters) { f = Biquad(); }
     smoothedF0 = 0.f;
+    ratioSm.fill (0.f);
+    fxCapacity = juce::jmax (samplesPerBlock, 512);
+    for (auto& b : fxBus) b.setSize (2, fxCapacity);
+    isoBuf.setSize (2, fxCapacity);
+    tmpBuf.setSize (2, fxCapacity);
+    reverb.setSampleRate (sr);
+    juce::Reverb::Parameters rp; rp.roomSize = 0.8f; rp.damping = 0.4f; rp.wetLevel = 1.f; rp.dryLevel = 0.f; rp.width = 1.f;
+    reverb.setParameters (rp);
+    spreadBuf.assign ((size_t) (sr * 0.05) + 2, 0.f);
+    spreadPos = 0; lfoPhase = 0.f;
 }
 
 bool PartialAudioProcessor::copySpectrum (std::array<float, numBins>& dest) const
@@ -215,11 +300,16 @@ void PartialAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     smoothedF0 = smoothedF0 <= 0.f ? target : smoothedF0 + 0.35f * (target - smoothedF0);
     displayF0.store (smoothedF0);
 
-    // 3) filtres par partiel
+    // 3) filtres par partiel (ratios inharmoniques lissés)
+    for (int j = 0; j < partial::perBank; ++j)
+    {
+        const float t = partialRatio (partial::perBank + j);
+        ratioSm[(size_t) j] = ratioSm[(size_t) j] <= 0.f ? t : ratioSm[(size_t) j] + 0.3f * (t - ratioSm[(size_t) j]);
+    }
     for (int i = 0; i < partial::numPartials; ++i)
     {
         const size_t k = (size_t) i;
-        const double f = (double) smoothedF0 * partial::ratio (i);
+        const double f = (double) smoothedF0 * (double) smoothedRatio (i);
         const bool kill = killP[k]->load() > 0.5f;
         const float g = gainP[k]->load();
         active[k] = onP[k]->load() > 0.5f && f < 0.45 * sr && (kill || std::abs (g) > 0.01f);
@@ -230,6 +320,86 @@ void PartialAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
         if (active[(size_t) i])
             for (int ch = 0; ch < juce::jmin (2, main.getNumChannels()); ++ch)
                 filters[(size_t) i].process (main.getWritePointer (ch), n, ch);
+
+    routeAndMix (main, n, sr);
+}
+
+float PartialAudioProcessor::smoothedRatio (int i) const
+{
+    return partial::isHarmonic (i) ? (float) (i + 1) : ratioSm[(size_t) (i - partial::perBank)];
+}
+
+// Isolation, routage libre partiel -> FX (SPACE / SPREAD / MOVEMENT), dry et retours.
+void PartialAudioProcessor::routeAndMix (juce::AudioBuffer<float>& main, int n, double sr)
+{
+    const int nc = juce::jmin (2, main.getNumChannels());
+    bool anyIso = false, anySend = false;
+    for (int i = 0; i < partial::numPartials; ++i)
+    {
+        anyIso |= isoP[(size_t) i]->load() > 0.5f;
+        for (int k = 0; k < 3; ++k) anySend |= sendP[(size_t) i][(size_t) k]->load() > 0.f;
+    }
+    const float dry = dryP->load();
+    if (! anyIso && ! anySend) { if (dry != 1.f) main.applyGain (dry); return; }
+    if (n > fxCapacity) return;
+
+    for (auto& b : fxBus) b.clear();
+    isoBuf.clear();
+    for (int i = 0; i < partial::numPartials; ++i)
+    {
+        const size_t k = (size_t) i;
+        const bool iso = isoP[k]->load() > 0.5f;
+        float s[3]; bool send = false;
+        for (int j = 0; j < 3; ++j) { s[j] = sendP[k][(size_t) j]->load(); send |= s[j] > 0.f; }
+        if (! iso && ! send) continue;
+        const double f = (double) smoothedF0 * (double) smoothedRatio (i);
+        if (f >= 0.45 * sr) continue;
+        bpFilters[k].setBandpass (sr, f, 8.0);
+        for (int ch = 0; ch < nc; ++ch)
+        {
+            tmpBuf.copyFrom (ch, 0, main, ch, 0, n);
+            bpFilters[k].process (tmpBuf.getWritePointer (ch), n, ch);
+            for (int j = 0; j < 3; ++j) if (s[j] > 0.f) fxBus[j].addFrom (ch, 0, tmpBuf, ch, 0, n, s[j]);
+            if (iso) isoBuf.addFrom (ch, 0, tmpBuf, ch, 0, n);
+        }
+    }
+    if (anyIso)
+        for (int ch = 0; ch < nc; ++ch) main.copyFrom (ch, 0, isoBuf, ch, 0, n);
+    main.applyGain (dry);
+
+    // SPACE : réverbération
+    reverb.processStereo (fxBus[0].getWritePointer (0), fxBus[0].getWritePointer (1), n);
+    // SPREAD : décorrélation stéréo (retard de 12 ms sur le canal droit)
+    {
+        auto* l = fxBus[1].getWritePointer (0); auto* r = fxBus[1].getWritePointer (1);
+        const int len = (int) spreadBuf.size(), d = juce::jmin (len - 1, (int) (sr * 0.012));
+        for (int i = 0; i < n; ++i)
+        {
+            const float in = 0.5f * (l[i] + r[i]);
+            spreadBuf[(size_t) spreadPos] = in;
+            const float del = spreadBuf[(size_t) ((spreadPos - d + len) % len)];
+            spreadPos = (spreadPos + 1) % len;
+            l[i] = in; r[i] = del;
+        }
+    }
+    // MOVEMENT : auto-pan
+    {
+        auto* l = fxBus[2].getWritePointer (0); auto* r = fxBus[2].getWritePointer (1);
+        const float inc = juce::MathConstants<float>::twoPi * movRateP->load() / (float) sr;
+        for (int i = 0; i < n; ++i)
+        {
+            const float th = (0.5f + 0.5f * std::sin (lfoPhase)) * juce::MathConstants<float>::halfPi;
+            const float in = 0.5f * (l[i] + r[i]);
+            l[i] = in * std::cos (th) * 1.414f; r[i] = in * std::sin (th) * 1.414f;
+            lfoPhase += inc; if (lfoPhase > juce::MathConstants<float>::twoPi) lfoPhase -= juce::MathConstants<float>::twoPi;
+        }
+    }
+    const float ret = fxRetP->load();
+    for (int j = 0; j < 3; ++j)
+    {
+        if (nc == 1) { main.addFrom (0, 0, fxBus[j], 0, 0, n, ret); main.addFrom (0, 0, fxBus[j], 1, 0, n, ret); }
+        else for (int ch = 0; ch < 2; ++ch) main.addFrom (ch, 0, fxBus[j], ch, 0, n, ret);
+    }
 }
 
 juce::AudioProcessorEditor* PartialAudioProcessor::createEditor() { return new PartialAudioProcessorEditor (*this); }

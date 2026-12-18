@@ -24,6 +24,14 @@ struct Biquad
         a2 = (float) ((1.0 - al / A) / a0);
     }
 
+    void setBandpass (double sr, double f, double q)   // gain 0 dB au centre
+    {
+        const double w0 = 2.0 * 3.14159265358979323846 * f / sr;
+        const double al = std::sin (w0) / (2.0 * q), c = std::cos (w0), a0 = 1.0 + al;
+        b0 = (float) (al / a0); b1 = 0.f; b2 = (float) (-al / a0);
+        a1 = (float) ((-2.0 * c) / a0); a2 = (float) ((1.0 - al) / a0);
+    }
+
     void process (float* d, int n, int ch)
     {
         float s1 = z1[ch], s2 = z2[ch];

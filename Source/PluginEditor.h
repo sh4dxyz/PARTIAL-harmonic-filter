@@ -13,6 +13,7 @@ public:
     void mouseDoubleClick (const juce::MouseEvent&) override;
 
     std::function<void (int)> onSelect;
+    void toggleCapture() { hasRef = ! hasRef; if (hasRef) ref = shown; }
     int selected = 0;
 
 private:
@@ -25,8 +26,10 @@ private:
     int nodeAt (juce::Point<float>) const;
 
     PartialAudioProcessor& proc;
-    std::array<float, PartialAudioProcessor::numBins> shown {};
-    float shownF0 = 110.f;
+    std::array<float, PartialAudioProcessor::numBins> shown {}, ref {};
+    std::array<float, partial::numPartials> shownRatio {};
+    float shownF0 = 110.f, fLo = 20.f, fHi = 20000.f;
+    bool hasRef = false;
     int dragging = -1;
 };
 
@@ -46,7 +49,11 @@ private:
     PartialAudioProcessor& proc;
     SpectrumView spectrum;
 
-    juce::TextButton viewButtons[3];
+    juce::TextButton viewButtons[3], captureButton { "CAPTURE" };
+    juce::ComboBox zoomBox;
+    juce::ToggleButton freezeButton { "FREEZE" }, isoButton { "SOLO" };
+    juce::Slider sendSliders[3], dryDlider, fxRetSlider, movRateSlider;
+    juce::Label fxLabels[3], dryLabel, retLabel, rateLabel, residualLabel;
     juce::ComboBox modeBox, timeResBox, gainResBox;
     juce::ToggleButton scButton { "SIDECHAIN" }, onButton { "ON" }, killButton { "KILL" };
     juce::Slider gainSlider, freeSlider;
@@ -55,9 +62,9 @@ private:
     using CA = juce::AudioProcessorValueTreeState::ComboBoxAttachment;
     using BA = juce::AudioProcessorValueTreeState::ButtonAttachment;
     using SA = juce::AudioProcessorValueTreeState::SliderAttachment;
-    std::unique_ptr<CA> modeAtt, timeAtt, gainResAtt;
-    std::unique_ptr<BA> scAtt, onAtt, killAtt;
-    std::unique_ptr<SA> gainAtt, freeAtt;
+    std::unique_ptr<CA> modeAtt, timeAtt, gainResAtt, zoomAtt;
+    std::unique_ptr<BA> scAtt, onAtt, killAtt, freezeAtt, isoAtt;
+    std::unique_ptr<SA> gainAtt, freeAtt, sendAtt[3], dryAtt, retAtt, rateAtt;
     int selected = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (PartialAudioProcessorEditor)
