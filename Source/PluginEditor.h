@@ -15,6 +15,7 @@ public:
     std::function<void (int)> onSelect;
     void toggleCapture() { hasRef = ! hasRef; if (hasRef) ref = shown; }
     int selected = 0;
+    bool hasRef = false;
 
 private:
     void timerCallback() override;
@@ -29,7 +30,6 @@ private:
     std::array<float, PartialAudioProcessor::numBins> shown {}, ref {};
     std::array<float, partial::numPartials> shownRatio {};
     float shownF0 = 110.f, fLo = 20.f, fHi = 20000.f;
-    bool hasRef = false;
     int dragging = -1;
 };
 
