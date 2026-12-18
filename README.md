@@ -16,3 +16,5 @@ Frequency Zoom, Time/Gain Resolution, Isolation (SOLO), routage libre partiel �
 Dry / FX Return, détection par sidechain externe, visualisation FX (anneau violet).
 À faire : POLY réel, traitement dynamique, sortie sidechain (non supportée par VST3), suite du cahier des charges
 (le texte reçu s'arrête au code couleur de la section 5).
+
+Build CI : l'artefact `PARTIAL-macOS` (.pkg) apparaît dans l'onglet Actions après un run vert.
