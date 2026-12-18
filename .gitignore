@@ -1,0 +1,4 @@
+build/
+pkgroot/
+dist/
+.companion-cache/
