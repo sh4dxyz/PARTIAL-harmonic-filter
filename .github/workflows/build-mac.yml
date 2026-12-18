@@ -15,7 +15,13 @@ jobs:
       - name: Configure
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
       - name: Build
-        run: cmake --build build --config Release -j 4
+        run: |
+          set -o pipefail
+          if ! cmake --build build --config Release -j 4 2>&1 | tee build.log; then
+            msg=$(grep -E "error:|Error |undefined" build.log | head -40 | awk 'BEGIN{ORS="%0A"}{print}')
+            echo "::error title=Erreurs de compilation::$msg"
+            exit 1
+          fi
       - name: Package
         run: ./packaging/build_pkg.sh
       - uses: actions/upload-artifact@v4
